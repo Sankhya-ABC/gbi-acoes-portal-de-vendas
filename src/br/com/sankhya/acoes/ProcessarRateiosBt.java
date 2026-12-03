@@ -17,6 +17,7 @@ import br.com.sankhya.jape.util.FinderWrapper;
 import br.com.sankhya.jape.vo.DynamicVO;
 import br.com.sankhya.jape.wrapper.JapeFactory;
 import br.com.sankhya.jape.wrapper.JapeWrapper;
+import br.com.sankhya.modelcore.auth.AuthenticationInfo;
 import br.com.sankhya.modelcore.util.DynamicEntityNames;
 import br.com.sankhya.modelcore.util.EntityFacadeFactory;
 
@@ -24,167 +25,40 @@ public class ProcessarRateiosBt implements RegraNegocioJava {
 
 	@Override
     public void executa(ContextoRegra contexto) throws Exception {
-    	Boolean processado  = false;
-
         BigDecimal nunota = contexto.getNunota();
-    		
+
 		processarDespesaRepresentante(nunota);
-        
-    	processado = validarRateio(contexto, nunota);
+
+		// 19/11/2026: o rateio manual virou os botões RatearFinanceiroBt/CancelarRateioBt (Central de Notas). Aqui fica
+		// só o automático da NOTA faturada de pedido rateado: o financeiro da nota é gerado do zero no faturamento e
+		// não herda o título da 501 do pedido (a provisão da 501 do pedido é baixada pela PROVISAO_FIN).
+		ratearNotaFaturada(contexto, nunota);
     }
 
-	private Boolean validarRateio(ContextoRegra ctx, BigDecimal nunota) 
-		throws Exception {
-		
-		JapeSession.SessionHandle hnd = null;
-		JdbcWrapper              jdbc = null;
-		
-		String        tipmov = "X";
-		String    statusNota = "X";  
-		BigDecimal prOficial = BigDecimal.ZERO;
-		BigDecimal prAlter   = BigDecimal.ZERO;
-		String processarRat  = "X";  
-		Boolean processado   = false;
-		
-		StringBuffer sql = new StringBuffer("");
-		
-		if (nunota.compareTo(BigDecimal.ZERO) == 0){
-			return processado;
+	private void ratearNotaFaturada(ContextoRegra ctx, BigDecimal nunota) throws Exception {
+		if (nunota == null || nunota.compareTo(BigDecimal.ZERO) == 0) {
+			return;
+		}
+		BigDecimal codusu = ctx.getUsuarioLogado();
+		if (codusu == null) {
+			AuthenticationInfo auth = AuthenticationInfo.getCurrentOrNull();
+			codusu = auth != null ? auth.getUserID() : BigDecimal.ZERO;
 		}
 
-		try {
-			hnd = JapeSession.open();
-			EntityFacade entityFacade = EntityFacadeFactory.getDWFFacade();
-			jdbc = entityFacade.getJdbcWrapper();
-			NativeSql nativeSql = new NativeSql(jdbc);
-			ResultSet query;
-			
-			// Processar o rateio apenas quando os requisitos foram validos
-			// - Notas confirmadas [STATUSNOTA = 'L']
-			// - Tem que estar preenchido os "% Rep. Oficial" "% Rep. Alternativo"  [AD_PROFICIAL > 0] e/ou [AD_PRALTER > 0]
-			// - Tem que estar pendente de rateio [AD_PROCESSARRAT = 'N']
-			
-			sql = new StringBuffer("");
-			
-			sql.append(" SELECT CAB.NUNOTA, CAB.TIPMOV, CAB.STATUSNOTA, ISNULL(CAB.AD_PROFICIAL,0) AS AD_PROFICIAL, ISNULL(CAB.AD_PRALTER,0) AS AD_PRALTER, ISNULL(CAB.AD_PROCESSARRAT,'N') AS AD_PROCESSARRAT "); 
-			sql.append("   FROM TGFCAB CAB ");
-			sql.append("  WHERE CAB.NUNOTA = " + nunota + " ");
-			
-			query = nativeSql.executeQuery(sql);
-			
-			while (query.next()) {
-				
-				tipmov       = query.getString("TIPMOV");
-				statusNota   = query.getString("STATUSNOTA");
-				prOficial    = query.getBigDecimal("AD_PROFICIAL");
-				prAlter      = query.getBigDecimal("AD_PRALTER");
-				processarRat = query.getString("AD_PROCESSARRAT");		
-				
-			}
-			
-			if (prOficial.compareTo(BigDecimal.ZERO) <= 0 ||
-			    prAlter.compareTo(BigDecimal.ZERO) <= 0) {
-
-			    return false;
-			}
-						
-			processado = processarRateio(ctx, nunota, prOficial, prAlter);
-			    		
-		} finally {
-			JdbcWrapper.closeSession(jdbc);
-			JapeSession.close(hnd);
-		}
-		
-		return processado;
-	}
-	
-	private Boolean processarRateio(ContextoRegra ctx, BigDecimal nunota, BigDecimal prOficial, BigDecimal prAlter) 
-			throws Exception {
-
 		JapeSession.SessionHandle hnd = null;
-		JdbcWrapper              jdbc = null;
-		
-		BigDecimal novoFin          = null;
-		BigDecimal nuFin            = null;
-		BigDecimal codemp           = new BigDecimal(0);
-		BigDecimal codempAlter      = new BigDecimal(0);
-		BigDecimal vlrDesdob        = new BigDecimal(0);
-		BigDecimal vlrDesdobOficial = new BigDecimal(0);
-		BigDecimal vlrDesdobAlter   = new BigDecimal(0);
-		
-		NativeSql  updateSQL = null;
-		
-		/*Criando o Rateio - Parceiro Rep. Alternativo (%) - AD_PRALTER */
+		JdbcWrapper jdbc = null;
 		try {
 			hnd = JapeSession.open();
-			EntityFacade dwfFacade = EntityFacadeFactory.getDWFFacade();
-			jdbc = dwfFacade.getJdbcWrapper();
+			hnd.setFindersMaxRows(-1);
+			jdbc = EntityFacadeFactory.getDWFFacade().getJdbcWrapper();
 			jdbc.openSession();
-			
-			FinderWrapper finder = new FinderWrapper(DynamicEntityNames.FINANCEIRO, "this.NUNOTA = ?", new Object[] { nunota });
-			finder.setOrderBy("NUFIN");
-			
-			Collection<DynamicVO> colfintemp = dwfFacade.findByDynamicFinderAsVO(finder);
-						
-			for (DynamicVO fintempVO : colfintemp) {
-				
-				JapeWrapper finDAO = JapeFactory.dao(DynamicEntityNames.FINANCEIRO);				
-				nuFin = fintempVO.asBigDecimalOrZero("NUFIN");
-				
-				vlrDesdob        = fintempVO.asBigDecimalOrZero("VLRDESDOB");
-				vlrDesdobOficial = vlrDesdob.multiply(prOficial).divide(new BigDecimal(100));
-				vlrDesdobAlter   = vlrDesdob.multiply(prAlter).divide(new BigDecimal(100));
-				codemp           = fintempVO.asBigDecimalOrZero("CODEMP");
-				codempAlter      = new BigDecimal(501);
-			
-				DynamicVO finVO = finDAO.create()	
-						.set("CODEMP", codempAlter)
-						.set("CODPARC", fintempVO.asBigDecimalOrZero("CODPARC"))
-						.set("VLRDESDOB", vlrDesdobAlter)
-						.set("DTNEG",  fintempVO.asTimestamp("DTNEG"))
-						.set("RECDESP", fintempVO.asBigDecimalOrZero("RECDESP"))
-						.set("CODNAT", fintempVO.asBigDecimalOrZero("CODNAT"))
-						.set("CODBCO", fintempVO.asBigDecimalOrZero("CODBCO"))
-						.set("CODTIPTIT", fintempVO.asBigDecimalOrZero("CODTIPTIT"))
-						.set("DTVENC",  fintempVO.asTimestamp("DTVENC"))
-						.set("DTVENCINIC",  fintempVO.asTimestamp("DTVENCINIC"))
-						.set("DHMOV",  fintempVO.asTimestamp("DHMOV"))
-						.set("DTALTER",  fintempVO.asTimestamp("DTALTER"))
-						.set("HISTORICO", fintempVO.asString("HISTORICO"))
-						.set("PROVISAO", fintempVO.asString("PROVISAO"))
-						.set("CODTIPOPER", fintempVO.asBigDecimalOrZero("CODTIPOPER"))	
-						.set("CODCENCUS", fintempVO.asBigDecimalOrZero("CODCENCUS"))
-						.set("ORIGEM", "E")				
-						//.set("CODCTABCOINT", fintempVO.asBigDecimalOrZero("CODCTABCOINT"))
-						.set("NUMNOTA", fintempVO.asBigDecimalOrZero("NUMNOTA"))
-						.set("NUNOTA", fintempVO.asBigDecimalOrZero("NUNOTA"))
-						.set("AD_NUNOTAREP", fintempVO.asBigDecimalOrZero("NUNOTA"))
-						.set("CODUSU", fintempVO.asBigDecimalOrZero("CODUSU"))
-						.save();
-				
-				   novoFin = (BigDecimal) finVO.getProperty("NUFIN");
-				   
-				   if (novoFin.compareTo(BigDecimal.ZERO) == 0){
-						throw new Exception("Não foi gerado o financeiro corretamente. Nro Financeiro: "+ novoFin);
-				   } 
-				   
-				   /*Atualiza o Rateio - Parceiro Rep. Oficial (%) - AD_PROFICIAL */
-				   	
-				   updateSQL = new NativeSql(jdbc);
-				   
-				   updateSQL.executeUpdate("UPDATE TGFFIN SET VLRDESDOB = "+vlrDesdobOficial+" WHERE CODEMP = "+codemp + " AND NUNOTA = "+nunota+" AND NUFIN = "+nuFin);
-				   
-				   updateSQL.executeUpdate("UPDATE TGFCAB SET AD_PROCESSARRAT = 'S' WHERE CODEMP = "+codemp + " AND NUNOTA = "+nunota);
-			}
-			
+			RateioFinanceiroHelper.ratearPelaOrigem(jdbc, nunota, codusu);
 		} finally {
 			JdbcWrapper.closeSession(jdbc);
 			JapeSession.close(hnd);
-		}			
-		
-		return true;
+		}
 	}
-	
+
 	private void processarDespesaRepresentante(BigDecimal nunota) throws Exception {
 
 	    JapeSession.SessionHandle hnd = null;
@@ -198,6 +72,7 @@ public class ProcessarRateiosBt implements RegraNegocioJava {
 	        jdbc.openSession(); 
 
 	        BigDecimal vlrNota        = BigDecimal.ZERO;
+	        BigDecimal numNota        = BigDecimal.ZERO;
 	        BigDecimal percComissao   = BigDecimal.ZERO;
 	        BigDecimal percReducao    = BigDecimal.ZERO;
 	        BigDecimal codParcRepres  = BigDecimal.ZERO;
@@ -227,7 +102,7 @@ public class ProcessarRateiosBt implements RegraNegocioJava {
             sql = new NativeSql(jdbc);
             
 	        sql.appendSql(
-	            "SELECT CAB.VLRNOTA, CAB.AD_CARTEIRA, CAB.AD_PARCREPRES, " +
+	            "SELECT CAB.VLRNOTA, CAB.NUMNOTA, CAB.AD_CARTEIRA, CAB.AD_PARCREPRES, " +
 	            "       ISNULL(CAB.AD_REDUCPERCCOM,0) AD_REDUCPERCCOM, " +
 	            "       ISNULL(PAR.AD_COMVENDA,0) AD_COMVENDA, " +
 	            "       ISNULL(PAR.AD_DEBITARCOM,'N') AD_DEBITARCOM " +
@@ -245,6 +120,7 @@ public class ProcessarRateiosBt implements RegraNegocioJava {
 
 	        carteira        = rs.getString("AD_CARTEIRA");
 	        vlrNota         = rs.getBigDecimal("VLRNOTA");
+	        numNota         = rs.getBigDecimal("NUMNOTA");
 	        codParcRepres   = rs.getBigDecimal("AD_PARCREPRES");
 	        percReducao     = rs.getBigDecimal("AD_REDUCPERCCOM");
 	        percComissao    = rs.getBigDecimal("AD_COMVENDA");
@@ -262,15 +138,25 @@ public class ProcessarRateiosBt implements RegraNegocioJava {
 	            return;
 	        }
 
+	        // Idempotência (18/11/2026): a despesa é gravada com a nota em AD_NUNOTAORIG (sem NUNOTA) — a checagem
+	        // antiga por NUNOTA nunca achava o título já criado e a regra gerava outra despesa a cada execução.
 	        NativeSql check = new NativeSql(jdbc);
 	        check.appendSql(
 	            "SELECT 1 FROM TGFFIN " +
-	            "WHERE NUNOTA = ? AND CODPARC = ? AND RECDESP = -1"
+	            "WHERE (AD_NUNOTAORIG = ? OR NUNOTA = ?) AND CODPARC = ? AND RECDESP = -1 " +
+	            "  AND CODTIPOPER = 1600 AND CODNAT = 4040000"
 	        );
+	        check.addParameter(nunota);
 	        check.addParameter(nunota);
 	        check.addParameter(codParcRepres);
 
-	        if (check.executeQuery().next()) {
+	        boolean jaExiste;
+	        try {
+	            jaExiste = check.executeQuery().next();
+	        } finally {
+	            NativeSql.releaseResources(check);
+	        }
+	        if (jaExiste) {
 	            return;
 	        }
 
@@ -289,7 +175,7 @@ public class ProcessarRateiosBt implements RegraNegocioJava {
 	        JapeWrapper finDAO = JapeFactory.dao(DynamicEntityNames.FINANCEIRO);
 
 	        finDAO.create()
-            	.set("NUMNOTA", BigDecimal.ZERO) 
+            	.set("NUMNOTA", numNota != null ? numNota : BigDecimal.ZERO) 
             	.set("CODEMP", BigDecimal.ONE) 
 	            .set("CODPARC", codParcRepres)
                 .set("CODTIPTIT", BigDecimal.ONE) 
